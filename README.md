@@ -29,6 +29,7 @@ Use **Settings → Export JSON / Import JSON** to move data or recover from a wi
 ## Money model (unchanged)
 
 - Available balance = starting balance + income + transfers in − expenses − transfers out.
+- **Fresh start** (Settings → Start fresh, stored as `freshStart`): from the chosen date, available balance = the balance entered for that date + only entries dated on or after it. Older entries are kept unchanged. Debts can be marked cleared at the same time without a ledger entry (reversible), and repeating entries skip to their first date after the start.
 - Debts, flip stock and target allocations are **never** counted as cash.
 - Allocating money to a target is a planning earmark only. It creates no ledger row and cannot exceed the unallocated balance. Unallocated = balance − allocations.
 
