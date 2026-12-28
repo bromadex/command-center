@@ -528,6 +528,10 @@ kbd{font:11px var(--font);padding:1px 6px;border-radius:6px;border:1px solid var
 .ms-model{margin-top:8px;padding:10px 12px;border-radius:12px;background:rgba(127,227,180,.08);border:1px solid rgba(127,227,180,.3);font-size:15px}
 .ms-mark{display:flex;align-items:center;gap:6px;font-size:13.5px;color:var(--cc-ink-2)}.ms-mark select{width:auto;padding:4px 8px}
 @media (max-width:760px){.ms-hero{grid-template-columns:1fr}.ms-grade{grid-template-columns:repeat(2,minmax(0,1fr))}.ms-front{font-size:19px}.ms-paper{grid-template-columns:minmax(0,1fr)}.ms-paper>div:first-child{display:none}.ms-tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));width:100%}.ms-tabs button{padding:8px 2px;font-size:12px;text-align:center}.ms-tabs .material-symbols-outlined{display:none}.ms-cover h2{font-size:21px}}
+/* Fresh start */
+.tl-fresh{margin:14px 0;padding:12px 14px;border-radius:14px;border:1px dashed var(--cc-lav);background:rgba(169,112,255,.12);font-weight:600;font-size:14px}.tl-fresh small{display:block;font-weight:400;color:var(--cc-ink-2);margin-top:2px}
+.fresh-ck{display:flex;gap:10px;align-items:flex-start;margin-top:12px;font-size:14px;color:var(--cc-ink);text-transform:none;letter-spacing:0}.fresh-ck input{width:auto;margin-top:3px;flex:none}
+.fresh-ask{flex-wrap:wrap}.fresh-ask .alert-text{flex:1 1 260px}.fresh-ask input{width:140px;flex:0 1 140px}
 /* House project */
 .hse{display:grid;gap:18px}
 .hse-hero{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:20px;align-items:start}
@@ -922,6 +926,7 @@ kbd{font:11px var(--font);padding:1px 6px;border-radius:6px;border:1px solid var
       <p style="color:var(--ink-dim); margin:0">Personal Command Center · schema <span class="mono" id="schemaVersionDisplay"></span><br>Storage: <span class="mono">garageFund.v5.1</span> (finance, targets, ideas, plan, books) and <span class="mono">studyCommandCenterV1</span> (Study Center). The key names are kept so your existing data and older backups keep working.</p>
     </div>
     </div>
+    <div class="card" style="margin-top:16px" id="freshHost"></div>
     <div class="card" style="margin-top:16px" id="syncCard">
       <h3><span class="dot"></span><span class="material-symbols-outlined">cloud_sync</span> Cloud sync (Supabase)</h3>
       <p style="color:var(--ink-dim); margin:0 0 12px">Sign in to keep your data in your private Supabase table instead of only in this browser. Every change is saved a few seconds later, and any phone or computer you sign in on loads the same data. Only your account can read it.</p>
@@ -1454,6 +1459,7 @@ const Store = (() => {
     sheinEarnings: [],
     rounds: [],
     house: null,
+    freshStart: null,
     ui: { tab: 'ledger', ledgerFilter: 'all', budgetMonth: Utils.monthKey(Utils.todayISO()), showSettled: false, forecastDays: 30, ledgerPeriod: 'month' }
   };
   
@@ -1476,6 +1482,42 @@ const Store = (() => {
   return { get, set, add, update, remove, persist };
 })();
 
+// Fresh start: from `freshStart.date` the balance is `balanceCents` plus only what is dated on or
+// after that day. Older records are never changed or deleted; they just stop counting toward the
+// balance. balanceCents null = date chosen, balance still to be entered (nothing changes yet).
+const Fresh = (() => {
+  const cfg = () => { const f = Store.get().freshStart; return f && /^\d{4}-\d{2}-\d{2}$/.test(f.date || '') ? f : null; };
+  const active = () => { const f = cfg(); return f && Number.isFinite(f.balanceCents) && Utils.todayISO() >= f.date ? f : null; };
+  const opening = () => { const a = active(); return a ? a.balanceCents : (Store.get().openingBalanceCents || 0); };
+  const tx = () => { const a = active(), all = Store.get().transactions; return a ? all.filter(t => t.date >= a.date) : all; };
+  const label = iso => new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  // First occurrence of a repeating entry on or after `from`, so untracked months are not back-filled.
+  const skipTo = (t, from) => {
+    if (!t.recurring || !t.nextDueDate || t.nextDueDate >= from) return t;
+    const d0 = new Date(t.nextDueDate + 'T00:00:00'), day = d0.getDate();
+    let iso = t.nextDueDate, i = 0;
+    while (iso < from && ++i < 2000) {
+      let d;
+      if (t.recurring === 'weekly') { d = new Date(d0); d.setDate(d.getDate() + 7 * i); }
+      else { const last = new Date(d0.getFullYear(), d0.getMonth() + i + 1, 0).getDate(); d = new Date(d0.getFullYear(), d0.getMonth() + i, Math.min(day, last)); }
+      iso = ccISO(d);
+    }
+    return { ...t, nextDueDate: iso };
+  };
+  // Settle without a ledger entry. The marked payment makes it reversible (Reopen, or removing the fresh start).
+  const clearDebt = d => d.remainingAmountCents > 0 ? { ...d, remainingAmountCents: 0, settled: true, payments: [...(d.payments || []), { id: Utils.uid(), amountCents: d.remainingAmountCents, date: Utils.todayISO(), freshStart: true }] } : d;
+  const save = ({ date, balanceCents, clearDirs }) => {
+    const s = Store.get();
+    Store.set({ freshStart: { date, balanceCents, setOn: Utils.todayISO() },
+      transactions: s.transactions.map(t => skipTo(t, date)),
+      debts: s.debts.map(d => (clearDirs || []).includes(d.dir) ? clearDebt(d) : d) });
+  };
+  const remove = () => Store.set({ freshStart: null, debts: Store.get().debts.map(d => {
+    const back = (d.payments || []).filter(x => x.freshStart).reduce((a, x) => a + x.amountCents, 0);
+    return back ? { ...d, remainingAmountCents: d.remainingAmountCents + back, settled: false, payments: d.payments.filter(x => !x.freshStart) } : d; }) });
+  return { cfg, active, opening, tx, label, save, remove };
+})();
+
 const Accounting = (() => {
   // horizonISO (optional): the date up to which expected debt settlements count toward projections.
   const getBalances = (horizonISO) => {
@@ -1484,7 +1526,7 @@ const Accounting = (() => {
     // FIX #14/#18: single-pot model — every income adds directly
     // to the balance, every expense (rent, etc.) subtracts from it directly, and any
     // starting balance you had saved before using this app is added on top.
-    const balanceCents = (s.openingBalanceCents || 0) + s.transactions.reduce((acc, t) => {
+    const balanceCents = Fresh.opening() + Fresh.tx().reduce((acc, t) => {
       if (t.type === 'income' || t.type === 'transfer_in') return acc + t.amountCents;
       if (t.type === 'expense' || t.type === 'transfer_out') return acc - t.amountCents;
       return acc;
@@ -1600,7 +1642,7 @@ const Accounting = (() => {
 
     // Build one net-effect-per-day, then a cumulative balance series over calendar days.
     const byDate = {};
-    s.transactions.forEach(t => {
+    Fresh.tx().forEach(t => {
       const delta = (t.type === 'income' || t.type === 'transfer_in') ? t.amountCents
                   : (t.type === 'expense' || t.type === 'transfer_out') ? -t.amountCents : 0;
       byDate[t.date] = (byDate[t.date] || 0) + delta;
@@ -1609,7 +1651,7 @@ const Accounting = (() => {
     if (dates.length < 4) return { insufficientData: true, pointsUsed: dates.length };
 
     const firstDate = dates[0];
-    let running = s.openingBalanceCents || 0;
+    let running = Fresh.opening();
     const points = dates.map(d => {
       running += byDate[d];
       return { x: Utils.daysBetween(firstDate, d), y: running };
@@ -1718,7 +1760,7 @@ const Render = (() => {
   function periodRange(p) {
     const t = Utils.todayISO(), d = new Date(t + 'T00:00:00');
     if (p === 'last') { d.setDate(1); d.setMonth(d.getMonth() - 1); const mk = Utils.monthKey(ccISO(d)); return { from: mk + '-01', to: mk + '-31', label: Utils.monthLabel(mk) }; }
-    if (p === '3m') { d.setDate(1); d.setMonth(d.getMonth() - 2); return { from: ccISO(d), to: '9999-12-31', label: 'Last 3 months' }; }
+    if (p === '3m') { d.setDate(1); d.setMonth(d.getMonth() - 2); const a = Fresh.active(), f3 = ccISO(d); return a && f3 < a.date ? { from: a.date, to: '9999-12-31', label: 'Since ' + Fresh.label(a.date) } : { from: f3, to: '9999-12-31', label: 'Last 3 months' }; }
     if (p === 'all') return { from: '0000-01-01', to: '9999-12-31', label: 'All time' };
     const mk = Utils.monthKey(t); return { from: mk + '-01', to: '9999-12-31', label: Utils.monthLabel(mk) };
   }
@@ -1749,7 +1791,7 @@ const Render = (() => {
       <div class="mny-bal">
         <div class="ov-eyebrow">Available balance</div>
         <div class="big num ${bal.balanceCents < 0 ? 'neg' : ''}">${Utils.fmt(bal.balanceCents)}</div>
-        <div class="muted" style="font-size:13px">Actual cash from your ledger${s.openingBalanceCents ? ', including your starting balance' : ''}.</div>
+        <div class="muted" style="font-size:13px">${Fresh.active() ? `Started with ${Utils.fmt(Fresh.active().balanceCents)} on ${Fresh.label(Fresh.active().date)}, plus everything since.` : `Actual cash from your ledger${s.openingBalanceCents ? ', including your starting balance' : ''}.`}</div>
         ${flow}
         <div class="chart-legend" style="margin-top:0"><span><i style="background:var(--cc-good)"></i>Income</span><span><i style="background:var(--cc-bad)"></i>Expenses</span><span class="muted">${r.label}</span></div>
       </div>
@@ -1785,9 +1827,12 @@ const Render = (() => {
     } else if (!rows.length) {
       list.innerHTML = `<div class="empty mny-empty"><span class="material-symbols-outlined">filter_alt_off</span><b>Nothing matches</b><span>Try another period, type or search term.</span></div>`;
     } else {
-      list.innerHTML = groups.map(g => {
+      const fa = Fresh.active();
+      list.innerHTML = groups.map((g, gi) => {
+        const pv = groups[gi - 1], edge = fa && pv && (pv.date >= fa.date) !== (g.date >= fa.date)
+          ? `<div class="tl-fresh"><span class="material-symbols-outlined" aria-hidden="true">flag</span> Fresh start ${Fresh.label(fa.date)} · ${Utils.fmt(fa.balanceCents)}<small>Older entries are kept but no longer count toward your balance</small></div>` : '';
         const dn = g.items.reduce((a, t) => a + (t.type === 'income' ? t.amountCents : t.type === 'expense' ? -t.amountCents : 0), 0);
-        return `<section class="tl-day"><header><b>${dayLabel(g.date)}</b><span class="num ${dn >= 0 ? 'pos' : 'neg'}">${dn >= 0 ? '+' : '−'}${Utils.fmt(Math.abs(dn))}</span></header>${g.items.map(t => {
+        return edge + `<section class="tl-day"><header><b>${dayLabel(g.date)}</b><span class="num ${dn >= 0 ? 'pos' : 'neg'}">${dn >= 0 ? '+' : '−'}${Utils.fmt(Math.abs(dn))}</span></header>${g.items.map(t => {
           const [kind, ic] = icoOf(t), plus = t.type === 'income' || t.type === 'transfer_in', og = originOf(t.category);
           const sub = [t.note ? escapeHtml(t.note) : '', t.recurring ? 'Repeats ' + (t.recurring === 'weekly' ? 'weekly' : 'monthly') : '', t.type.startsWith('transfer') ? (t.type === 'transfer_in' ? 'Transfer in' : 'Transfer out') : ''].filter(Boolean).join(' · ');
           return `<div class="tl-row"><span class="tl-ic ${kind}"><span class="material-symbols-outlined" aria-hidden="true">${ic}</span></span>
@@ -4217,6 +4262,7 @@ function go(page,sub,opts){
   if(page==='money'&&sub==='analysis')renderAnalysis();
   if(page==='rounds')renderRounds();
   if(page==='study'&&sub==='sc-metro'&&window.MetroStudy)MetroStudy.render();
+  if(page==='settings')renderFresh();
   if(page==='house')renderHouse();else{const hm=document.getElementById('hseM');if(hm)hm.innerHTML=''}
   // titles + subnav
   let title=P.label,subt=P.sub;
@@ -4345,12 +4391,31 @@ function hbars(items){ // flip profit [{name,v}]
 const ring=(p,size,stroke,color,inner)=>{p=Math.max(0,Math.min(100,p||0));const r=(size-stroke)/2,c=2*Math.PI*r;return `<div class="ov-ring" style="width:${size}px;height:${size}px"><svg width="${size}" height="${size}" style="transform:rotate(-90deg)" aria-hidden="true"><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="rgba(255,255,255,.12)" stroke-width="${stroke}"/><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="${color}" stroke-width="${stroke}" stroke-linecap="round" stroke-dasharray="${c*p/100} ${c}"/></svg><div class="in">${inner}</div></div>`};
 
 /* ---------- Overview ---------- */
+function renderFresh(){
+  const host=$('#freshHost');if(!host)return;
+  const s=Store.get(),f=Fresh.cfg(),t=Utils.todayISO(),y=+t.slice(0,4),def=f?f.date:t.slice(5)>='12-01'?(y+1)+'-01-01':t;
+  const open=dir=>s.debts.filter(d=>d.dir===dir&&d.remainingAmountCents>0),sum=a=>a.reduce((x,d)=>x+d.remainingAmountCents,0);
+  const line=(dir,text)=>{const o=open(dir);return o.length?`<label class="fresh-ck"><input type="checkbox" name="${dir}"> <span>${text} (${fmt(sum(o))}): ${o.map(d=>esc(d.person)+' '+fmt(d.remainingAmountCents)).join(', ')}</span></label>`:''};
+  host.innerHTML=`<h3><span class="dot"></span>${mi('flag')} Start fresh</h3>
+   <p style="color:var(--ink-dim);margin:0 0 12px">Restart your balance from a date you choose. Everything recorded before it is kept and can still be viewed, but only your starting balance and what you record from that day on count toward your money.</p>
+   ${f?`<p class="info" style="margin:0 0 12px">${Fresh.active()?`Active since ${Fresh.label(f.date)}, starting with ${fmt(f.balanceCents)}.`:f.balanceCents==null?`Set for ${Fresh.label(f.date)}. Balance not entered yet.`:`Set for ${Fresh.label(f.date)} with ${fmt(f.balanceCents)}.`}</p>`:''}
+   <form id="freshForm"><div class="rnd-form"><label>Start date<input name="date" type="date" required value="${def}"></label>
+    <label>Balance at the start of that day (USD)<input name="bal" type="number" step="0.01" placeholder="Leave empty to enter it on the day" value="${f&&f.balanceCents!=null?Utils.fromCents(f.balanceCents):''}"></label></div>
+    ${line('owe','Mark what I owe as cleared')}${line('owed','Mark what others owe me as cleared')}
+    <div class="row" style="margin-top:12px;flex-wrap:wrap"><button class="btn primary" type="submit">${f?'Save changes':'Set fresh start'}</button>${f?'<button class="btn ghost" type="button" id="freshOff">Remove fresh start</button>':''}</div></form>`;
+}
+document.addEventListener('submit',e=>{const f=e.target;
+  if(f.id==='freshAsk'){e.preventDefault();const c=Fresh.cfg();if(!c)return;Fresh.save({date:c.date,balanceCents:Utils.toCents(f.bal.value)});Render.all();return}
+  if(f.id!=='freshForm')return;e.preventDefault();
+  Fresh.save({date:f.date.value,balanceCents:f.bal.value.trim()===''?null:Utils.toCents(f.bal.value),clearDirs:['owe','owed'].filter(k=>f[k]&&f[k].checked)});Render.all()});
+document.addEventListener('click',e=>{if(e.target.closest('#freshOff')&&confirm('Remove the fresh start? Your balance goes back to counting every record, and debts it cleared are reopened.')){Fresh.remove();Render.all()}});
 function monthsBack(n){const out=[],d=new Date();d.setDate(1);for(let i=n-1;i>=0;i--){const x=new Date(d.getFullYear(),d.getMonth()-i,1);out.push(x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0'))}return out}
 function renderOverview(){
   const host=$('#app-overview');if(!host)return;
   const s=Store.get(),bal=Accounting.getBalances(),P=Planner.summary(),today=Utils.todayISO();
-  const inc=s.transactions.filter(t=>t.type==='income').reduce((a,t)=>a+t.amountCents,0);
-  const exp=s.transactions.filter(t=>t.type==='expense').reduce((a,t)=>a+t.amountCents,0);
+  const fa=Fresh.active(),ftx=Fresh.tx();
+  const inc=ftx.filter(t=>t.type==='income').reduce((a,t)=>a+t.amountCents,0);
+  const exp=ftx.filter(t=>t.type==='expense').reduce((a,t)=>a+t.amountCents,0);
   const net=inc-exp;
   const active=P.targets.filter(t=>t.status==='active');
   const empty=!s.transactions.length&&!s.debts.length&&!s.flips.length&&!P.targets.length;
@@ -4367,12 +4432,12 @@ function renderOverview(){
   const bars=ms.map(m=>({label:new Date(m+'-01T00:00:00').toLocaleDateString(undefined,{month:'short'}),...byM[m]}));
   const barsHas=bars.some(b=>b.a||b.b);
   // balance over time
-  const days={};s.transactions.forEach(t=>{const dlt=(t.type==='income'||t.type==='transfer_in')?t.amountCents:(t.type==='expense'||t.type==='transfer_out')?-t.amountCents:0;days[t.date]=(days[t.date]||0)+dlt});
-  let run=s.openingBalanceCents||0;const pts=Object.keys(days).sort().map(d=>({d,v:(run+=days[d])}));
+  const days={};ftx.forEach(t=>{const dlt=(t.type==='income'||t.type==='transfer_in')?t.amountCents:(t.type==='expense'||t.type==='transfer_out')?-t.amountCents:0;days[t.date]=(days[t.date]||0)+dlt});
+  let run=Fresh.opening();const pts=Object.keys(days).sort().map(d=>({d,v:(run+=days[d])}));if(fa)pts.unshift({d:fa.date,v:fa.balanceCents});
   // spending by category (this month, else all time)
   const mk=Utils.monthKey(today);let cats={},scope='this month';
   s.transactions.filter(t=>t.type==='expense'&&Utils.monthKey(t.date)===mk).forEach(t=>{const k=t.category.replace(/^Flip: .*/,'Flip purchases').replace(/^Debt Settlement.*/,'Debt settlements').replace(/^Target: .*/,'Target spending');cats[k]=(cats[k]||0)+t.amountCents});
-  if(!Object.keys(cats).length){scope='all time';s.transactions.filter(t=>t.type==='expense').forEach(t=>{const k=t.category.replace(/^Flip: .*/,'Flip purchases').replace(/^Debt Settlement.*/,'Debt settlements').replace(/^Target: .*/,'Target spending');cats[k]=(cats[k]||0)+t.amountCents})}
+  if(!Object.keys(cats).length){scope=fa?'since '+Fresh.label(fa.date):'all time';ftx.filter(t=>t.type==='expense').forEach(t=>{const k=t.category.replace(/^Flip: .*/,'Flip purchases').replace(/^Debt Settlement.*/,'Debt settlements').replace(/^Target: .*/,'Target spending');cats[k]=(cats[k]||0)+t.amountCents})}
   let ci=Object.entries(cats).map(([name,v])=>({name,v})).filter(x=>x.v>0).sort((a,b)=>b.v-a.v);
   if(ci.length>6){const rest=ci.slice(5).reduce((a,x)=>a+x.v,0);ci=[...ci.slice(0,5),{name:'Other',v:rest}]}
   // flips: realized profit per flip (same maths as Accounting)
@@ -4392,11 +4457,13 @@ function renderOverview(){
   const tshow=[...active].sort((a,b)=>({high:0,medium:1,low:2}[a.priority]-({high:0,medium:1,low:2}[b.priority]))||((a.deadline||'9').localeCompare(b.deadline||'9'))).slice(0,4);
   const qa=[['income','Add income','trending_up'],['expense','Record expense','trending_down'],['debt','Add debt','handshake'],['flip','Record flip','inventory_2'],['target','Create target','flag'],['idea','Capture idea','lightbulb'],['note','Book note','edit_note']];
 
+  const fc=Fresh.cfg();
+  if(fc&&fc.balanceCents==null)banner=(today>=fc.date?`<form class="alert fresh-ask" id="freshAsk"><span class="alert-text">${mi('flag')} Your fresh start is here. How much money did you have on ${Fresh.label(fc.date)}, before spending anything that day?</span><input name="bal" type="number" step="0.01" required placeholder="0.00" aria-label="Starting balance"><button class="btn small primary" type="submit">Start fresh</button></form>`:`<div class="alert"><span class="alert-text">${mi('flag')} Fresh start on ${Fresh.label(fc.date)}. You will be asked for your balance here on that day.</span><button class="btn small" data-go="settings">Change</button></div>`)+banner;
   host.innerHTML=`<div class="ov">${banner}
    ${empty?`<div class="card" style="text-align:center;padding:28px"><h2 style="font-size:22px;margin-bottom:6px">Welcome to your command center</h2><p class="muted" style="margin:0 auto 16px;max-width:480px">Nothing is logged yet. Record your first income or expense and this page fills in with real numbers. Nothing here is sample data.</p><div class="ov-act" style="justify-content:center">${qa.slice(0,2).map(([k,l,i])=>`<button data-quick="${k}">${mi(i)}${l}</button>`).join('')}<button data-quick="target">${mi('flag')}Create target</button></div></div>`:''}
    <div class="ov-hero">
     <section class="card ov-balance"><div class="ov-eyebrow">Available balance</div><div class="ov-big ${bal.balanceCents<0?'neg':''}">${fmt(bal.balanceCents)}</div>
-     <div class="muted" style="font-size:13px;position:relative;z-index:1">Actual cash from your ledger${s.openingBalanceCents?' including your starting balance':''}. Debts, stock and earmarks below are shown separately.</div>
+     <div class="muted" style="font-size:13px;position:relative;z-index:1">${fa?`Started with ${fmt(fa.balanceCents)} on ${Fresh.label(fa.date)}, plus everything since.`:`Actual cash from your ledger${s.openingBalanceCents?' including your starting balance':''}.`} Debts, stock and earmarks below are shown separately.</div>
      <div class="ov-mini"><div class="stat"><div class="k">Income</div><div class="v pos">${fmt(inc)}</div></div><div class="stat"><div class="k">Expenses</div><div class="v neg">${fmt(exp)}</div></div><div class="stat"><div class="k">Net cash flow</div><div class="v ${net>=0?'pos':'neg'}">${net>=0?'+':'−'}${fmt(Math.abs(net))}</div></div></div></section>
     <div class="ov-kpis">
      <div class="card ov-kpi"><div class="ov-eyebrow">Owed to me</div><div class="v pos">${fmt(bal.owedToMe)}</div><small>Receivable, not cash yet</small></div>
@@ -4733,6 +4800,11 @@ const catOf=t=>{const txt=(t.category||'')+' | '+(t.note||'');
   return{g:'Transfers',k:'transfer'}};
 const SPEND_KINDS=['living','people'];
 function anaRange(p){
+  const r=anaRange0(p),a=Fresh.active();if(!a||p==='all'||r.to<a.date)return r;
+  const o={...r};if(o.from<a.date){o.from=a.date;o.label='Since '+Fresh.label(a.date)}
+  if(o.pf&&o.pf<a.date){delete o.pf;delete o.pt;delete o.pl}
+  return o}
+function anaRange0(p){
   const t=Utils.todayISO(),now=new Date(t+'T00:00:00'),Y=now.getFullYear(),M=now.getMonth(),D=now.getDate();
   const first=(y,m)=>isoOf(new Date(y,m,1)),last=(y,m)=>isoOf(new Date(y,m+1,0));
   if(p==='last')return{from:first(Y,M-1),to:last(Y,M-1),label:Utils.monthLabel(first(Y,M-1).slice(0,7)),pf:first(Y,M-2),pt:last(Y,M-2),pl:'the month before'};
@@ -4793,7 +4865,7 @@ function renderAnalysis(){
   const nM=per==='12m'||per==='all'?12:6,ms=monthsBack(nM),byM=Object.fromEntries(ms.map(m=>[m,{a:0,b:0}]));
   tx.forEach(t=>{const m=Utils.monthKey(t.date);if(byM[m]){if(t.type==='income')byM[m].a+=t.amountCents;if(t.type==='expense')byM[m].b+=t.amountCents}});
   const bars=ms.map(m=>({label:new Date(m+'-01T00:00:00').toLocaleDateString(undefined,{month:'short'}),...byM[m]}));
-  const monthsWithSpend=bars.filter(b=>b.b);const avgM=monthsWithSpend.length?Math.round(monthsWithSpend.reduce((a,b)=>a+b.b,0)/monthsWithSpend.length):0;
+  const faM=(Fresh.active()||{date:''}).date.slice(0,7),monthsWithSpend=bars.filter((b,i)=>b.b&&ms[i]>=faM);const avgM=monthsWithSpend.length>(faM?1:0)?Math.round(monthsWithSpend.reduce((a,b)=>a+b.b,0)/monthsWithSpend.length):0;
   // spending habits
   const nBuy=A.exp.length,avgBuy=nBuy?Math.round(A.spent/nBuy):0;
   const amts=A.exp.map(t=>t.amountCents).sort((a,b)=>a-b),median=nBuy?amts[Math.floor((nBuy-1)/2)]:0;
@@ -4874,7 +4946,7 @@ document.addEventListener('click',e=>{
   const p=e.target.closest('[data-anap]');if(p){ls.set('cc.ana.period',p.dataset.anap);renderAnalysis();return}
 });
 
-window.CC={go,refresh(){badges();if(cur.page==='overview')renderOverview();if(cur.page==='money'&&cur.sub==='analysis')renderAnalysis();if(cur.page==='rounds')renderRounds();if(cur.page==='house')renderHouse()},badges};
+window.CC={go,refresh(){badges();if(cur.page==='settings')renderFresh();if(cur.page==='overview')renderOverview();if(cur.page==='money'&&cur.sub==='analysis')renderAnalysis();if(cur.page==='rounds')renderRounds();if(cur.page==='house')renderHouse()},badges};
 
 buildNav();
 setCollapsed(ls.get('cc.collapsed')==='1');
